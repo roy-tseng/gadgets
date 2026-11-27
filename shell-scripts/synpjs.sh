@@ -284,8 +284,9 @@ list_updated_repos() {
         return 0
     fi
 
-    # 依時間由新到舊排序並去除重複（同一 repo 可能因多重 affiliation 出現）
-    echo "$result" | sort -r -u | awk -F'|' '
+    # 先去除重複（同一 repo 可能因多重 affiliation 出現），
+    # 再依擁有者名稱字母排序（不分大小寫），同一擁有者內依推送時間由新到舊
+    echo "$result" | sort -u | sort -t'|' -k3,3f -k1,1r | awk -F'|' '
     BEGIN {
         printf "%-16s | %-14s | %-18s | %-28s | %s\n", "最後推送 (Pushed)", "可見性", "擁有者 (Owner)", "專案名 (Repository)", "網址 (URL)"
         print "----------------------------------------------------------------------------------------------------------------"

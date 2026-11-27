@@ -256,7 +256,8 @@ function Show-UpdatedRepos {
 
     $cutoff = [DateTimeOffset]::UtcNow.AddDays(-$Days)
 
-    # 去除重複（同一 repo 可能因多重 affiliation 出現），依推送時間由新到舊排序
+    # 去除重複（同一 repo 可能因多重 affiliation 出現），
+    # 再依擁有者名稱字母排序（不分大小寫），同一擁有者內依推送時間由新到舊
     $repos = @($lines | Where-Object { $_ } | ForEach-Object {
             # pushed_at 可能被 ConvertFrom-Json 轉成 DateTime(UTC) 或保留字串，兩者皆可轉型
             $r = $_ | ConvertFrom-Json
@@ -272,7 +273,7 @@ function Show-UpdatedRepos {
                     }
                 }
             }
-        } | Sort-Object Url -Unique | Sort-Object Pushed -Descending)
+        } | Sort-Object Url -Unique | Sort-Object Owner, @{ Expression = 'Pushed'; Descending = $true })
 
     $line = '=' * 112
     Write-Host ""
