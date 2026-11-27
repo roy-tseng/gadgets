@@ -14,9 +14,7 @@
 #      - 登入授權（需具備 repo 與 read:org 權限）：
 #          gh auth login
 #
-#   2. 安裝 jq (JSON 解析工具)：
-#      - macOS: brew install jq
-#      - Ubuntu / Debian / WSL: sudo apt install jq
+#   （不需要另外安裝 jq，JSON 由 gh 內建的 --jq 處理）
 #
 # 【使用方式】
 #   1. 給予執行權限：
@@ -28,6 +26,15 @@
 #
 #   3. 模式 B：組織批量同步（支援併行）
 #      ./synpjs.sh
+#
+#   4. 模式 C：列出最近 N 天內有更新 (push) 的儲存庫（預設 3 天）
+#      涵蓋自己擁有、協作者身分，以及所屬組織的 public / private 儲存庫
+#      ./synpjs.sh -u            # 最近 3 天
+#      ./synpjs.sh -u 7          # 最近 7 天
+#      ./synpjs.sh --updated=14  # 最近 14 天
+#
+#   5. 顯示說明：
+#      ./synpjs.sh -h
 #
 # ==============================================================================
 
@@ -198,6 +205,138 @@ print_summary_table() {
 }
 
 # ==============================================================================
+# 輔助函式：顯示使用說明
+# ==============================================================================
+print_usage() {
+    cat <<EOF
+用法:
+  $(basename "$0") [專案路徑 ...]       指定專案同步（未給路徑時讀取 $REPOS_FILE）
+  $(basename "$0")                      組織批量同步（讀取 $ORGS_FILE 或自動取得所屬組織）
+  $(basename "$0") -u|--updated [天數]  列出最近 N 天內有更新的儲存庫（預設 $DEFAULT_UPDATED_DAYS 天）
+  $(basename "$0") -h|--help            顯示此說明
+EOF
+}
+
+# ==============================================================================
+# 輔助函式：檢查 gh token 是否能存取組織（僅印出警告，不中斷流程）
+#   1. fine-grained PAT (github_pat_ 開頭) 只能存取單一 Resource owner，
+#      通常看不到組織的 repo。
+#   2. user/orgs 回傳空清單，代表 token 缺少 read:org 或組織未核准此 token。
+# ==============================================================================
+check_gh_token_access() {
+    local token orgs_count
+
+    token=$(gh auth token 2>/dev/null || true)
+    if [ -z "$token" ]; then
+        echo "⚠️  [警告] 無法取得 gh token，請先執行: gh auth login"
+        return 0
+    fi
+
+    if [[ "$token" == github_pat_* ]]; then
+        echo "⚠️  [警告] 目前 gh 使用的是 fine-grained PAT (github_pat_...)。"
+        echo "           此類 token 只能存取單一 Resource owner，組織的 repo 可能完全看不到。"
+        echo "           建議改用瀏覽器登入: gh auth login --hostname github.com --web"
+        echo "           或使用勾選 repo 與 read:org 的 classic PAT。"
+    fi
+
+    orgs_count=$(gh api user/orgs --paginate -q '.[].login' 2>/dev/null | grep -c . || true)
+    if [ "${orgs_count:-0}" -eq 0 ]; then
+        echo "⚠️  [警告] user/orgs 回傳空清單：token 可能缺少 read:org 權限，"
+        echo "           或組織啟用了存取限制尚未核准此 token（若您確實未加入任何組織可忽略）。"
+    fi
+}
+
+# ==============================================================================
+# 模式 C：列出最近 N 天內有更新 (push) 的儲存庫
+#   使用 user/repos API，affiliation 涵蓋 owner / collaborator / organization_member，
+#   visibility=all 同時包含 public 與 private。
+# ==============================================================================
+list_updated_repos() {
+    local days="$1"
+    local result
+
+    check_gh_token_access
+    echo "==> 查詢最近 ${days} 天內有更新的儲存庫（個人 / 協作 / 組織，public + private）..."
+
+    # 以 pushed 排序（新到舊），在 gh 內建的 jq 中以 epoch 秒比較，避免 GNU/BSD date 差異
+    result=$(gh api --paginate \
+        "user/repos?affiliation=owner,collaborator,organization_member&visibility=all&sort=pushed&direction=desc&per_page=100" \
+        --jq ".[]
+              | select(.pushed_at != null)
+              | select((.pushed_at | fromdateiso8601) >= (now - ${days} * 86400))
+              | [ (.pushed_at | fromdateiso8601 | strflocaltime(\"%Y-%m-%d %H:%M\")),
+                  (if .private then \"private\" else \"public\" end) + (if .archived then \"(arch)\" else \"\" end),
+                  .owner.login,
+                  .name,
+                  .html_url ]
+              | join(\"|\")") || {
+        echo "❌ [錯誤] 無法取得儲存庫清單，請確認 gh 已登入且具備 repo 與 read:org 權限。"
+        return 1
+    }
+
+    echo ""
+    echo "================================================================================================================"
+    echo "                                  最近 ${days} 天內更新的儲存庫 (UPDATED REPOS)                                    "
+    echo "================================================================================================================"
+
+    if [ -z "$result" ]; then
+        echo "最近 ${days} 天內沒有任何儲存庫更新。"
+        return 0
+    fi
+
+    # 依時間由新到舊排序並去除重複（同一 repo 可能因多重 affiliation 出現）
+    echo "$result" | sort -r -u | awk -F'|' '
+    BEGIN {
+        printf "%-16s | %-14s | %-18s | %-28s | %s\n", "最後推送 (Pushed)", "可見性", "擁有者 (Owner)", "專案名 (Repository)", "網址 (URL)"
+        print "----------------------------------------------------------------------------------------------------------------"
+    }
+    {
+        printf "%-16s | %-14s | %-18s | %-28s | %s\n", $1, $2, $3, $4, $5
+        count++
+    }
+    END {
+        print "----------------------------------------------------------------------------------------------------------------"
+        printf "共 %d 個儲存庫\n", count
+    }'
+    echo "================================================================================================================"
+}
+
+# ==============================================================================
+# 參數解析：選項需在路徑參數之前處理
+# ==============================================================================
+DEFAULT_UPDATED_DAYS=3
+
+case "${1:-}" in
+    -h|--help)
+        print_usage
+        exit 0
+        ;;
+    -u|--updated|--updated=*)
+        if [[ "$1" == --updated=* ]]; then
+            UPDATED_DAYS="${1#--updated=}"
+        elif [ -n "${2:-}" ]; then
+            UPDATED_DAYS="$2"
+        else
+            UPDATED_DAYS="$DEFAULT_UPDATED_DAYS"
+        fi
+
+        if ! [[ "$UPDATED_DAYS" =~ ^[0-9]+$ ]] || [ "$UPDATED_DAYS" -le 0 ]; then
+            echo "❌ [錯誤] 天數必須為正整數: $UPDATED_DAYS"
+            print_usage
+            exit 1
+        fi
+
+        list_updated_repos "$UPDATED_DAYS"
+        exit $?
+        ;;
+    -*)
+        echo "❌ [錯誤] 未知的選項: $1"
+        print_usage
+        exit 1
+        ;;
+esac
+
+# ==============================================================================
 # 模式 A：指定專案同步（檢查 CLI 參數或 REPOS_FILE）
 # ==============================================================================
 TARGET_REPOS=()
@@ -215,8 +354,24 @@ if [ ${#TARGET_REPOS[@]} -gt 0 ]; then
     echo "檢測到指定專案清單，以併行方式 (最大 ${MAX_JOBS} 個) 進行同步"
     echo "=================================================="
 
+    # 以完整路徑去除重複，避免同一儲存庫被併行 pull 而互相搶 git lock
+    # （Bash 3.2 無關聯陣列，改用換行分隔字串比對）
+    SEEN_PATHS=$'\n'
+
     for repo_arg in "${TARGET_REPOS[@]}"; do
-        repo_clean="${repo_arg%/}"
+        # 去除所有結尾的 / 與 \（保留單獨的根目錄 /）
+        repo_clean="$repo_arg"
+        while [ "${#repo_clean}" -gt 1 ] && { [ "${repo_clean%/}" != "$repo_clean" ] || [ "${repo_clean%\\}" != "$repo_clean" ]; }; do
+            repo_clean="${repo_clean%/}"
+            repo_clean="${repo_clean%\\}"
+        done
+
+        repo_key=$(get_full_path "$repo_clean")
+        case "$SEEN_PATHS" in
+            *$'\n'"$repo_key"$'\n'*) continue ;;
+        esac
+        SEEN_PATHS="${SEEN_PATHS}${repo_key}"$'\n'
+
         wait_for_job_slot
         ( sync_single_repo "$repo_clean" ) &
     done
@@ -229,6 +384,8 @@ fi
 # ==============================================================================
 # 模式 B：組織批量同步
 # ==============================================================================
+check_gh_token_access
+
 TARGET_DIR="$DEFAULT_ROOT_DIR"
 mkdir -p "$TARGET_DIR"
 

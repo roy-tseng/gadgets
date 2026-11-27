@@ -25,6 +25,15 @@
 #   2. 模式 B：組織批量同步（支援併行）
 #      ./synpjs.ps1
 #
+#   3. 模式 C：列出最近 N 天內有更新 (push) 的儲存庫（預設 3 天）
+#      涵蓋自己擁有、協作者身分，以及所屬組織的 public / private 儲存庫
+#      ./synpjs.ps1 -u            # 最近 3 天
+#      ./synpjs.ps1 -u 7          # 最近 7 天
+#      ./synpjs.ps1 --updated=14  # 最近 14 天
+#
+#   4. 顯示說明：
+#      ./synpjs.ps1 -h
+#
 # ==============================================================================
 
 param(
@@ -183,6 +192,147 @@ $FuncDefs = @{
 }
 
 # ==============================================================================
+# 輔助函式：顯示使用說明
+# ==============================================================================
+$DefaultUpdatedDays = 3
+
+function Write-Usage {
+    $name = Split-Path -Leaf $PSCommandPath
+    Write-Host @"
+用法:
+  $name [專案路徑 ...]       指定專案同步（未給路徑時讀取 $ReposFile）
+  $name                      組織批量同步（讀取 $OrgsFile 或自動取得所屬組織）
+  $name -u|--updated [天數]  列出最近 N 天內有更新的儲存庫（預設 $DefaultUpdatedDays 天）
+  $name -h|--help            顯示此說明
+"@
+}
+
+# ==============================================================================
+# 輔助函式：檢查 gh token 是否能存取組織（僅印出警告，不中斷流程）
+#   1. fine-grained PAT (github_pat_ 開頭) 只能存取單一 Resource owner，
+#      通常看不到組織的 repo。
+#   2. user/orgs 回傳空清單，代表 token 缺少 read:org 或組織未核准此 token。
+# ==============================================================================
+function Test-GhTokenAccess {
+    $token = gh auth token 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $token) {
+        Write-Host "⚠️  [警告] 無法取得 gh token，請先執行: gh auth login"
+        return
+    }
+
+    if ("$token".StartsWith('github_pat_')) {
+        Write-Host "⚠️  [警告] 目前 gh 使用的是 fine-grained PAT (github_pat_...)。"
+        Write-Host "           此類 token 只能存取單一 Resource owner，組織的 repo 可能完全看不到。"
+        Write-Host "           建議改用瀏覽器登入: gh auth login --hostname github.com --web"
+        Write-Host "           或使用勾選 repo 與 read:org 的 classic PAT。"
+    }
+
+    $orgList = @(gh api user/orgs --paginate -q '.[].login' 2>$null | Where-Object { $_ })
+    if ($orgList.Count -eq 0) {
+        Write-Host "⚠️  [警告] user/orgs 回傳空清單：token 可能缺少 read:org 權限，"
+        Write-Host "           或組織啟用了存取限制尚未核准此 token（若您確實未加入任何組織可忽略）。"
+    }
+}
+
+# ==============================================================================
+# 模式 C：列出最近 N 天內有更新 (push) 的儲存庫
+#   使用 user/repos API，affiliation 涵蓋 owner / collaborator / organization_member，
+#   visibility=all 同時包含 public 與 private。
+# ==============================================================================
+function Show-UpdatedRepos {
+    param([int]$Days)
+
+    Test-GhTokenAccess
+    Write-Host "==> 查詢最近 $Days 天內有更新的儲存庫（個人 / 協作 / 組織，public + private）..."
+
+    # --paginate 會輸出多個 JSON 陣列，改以 --jq 每行輸出一個物件再逐行解析
+    $endpoint = 'user/repos?affiliation=owner,collaborator,organization_member&visibility=all&sort=pushed&direction=desc&per_page=100'
+    $lines = gh api --paginate $endpoint `
+        --jq '.[] | {name, owner: .owner.login, private, archived, pushed_at, html_url}'
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "❌ [錯誤] 無法取得儲存庫清單，請確認 gh 已登入且具備 repo 與 read:org 權限。"
+        return 1
+    }
+
+    $cutoff = [DateTimeOffset]::UtcNow.AddDays(-$Days)
+
+    # 去除重複（同一 repo 可能因多重 affiliation 出現），依推送時間由新到舊排序
+    $repos = @($lines | Where-Object { $_ } | ForEach-Object {
+            # pushed_at 可能被 ConvertFrom-Json 轉成 DateTime(UTC) 或保留字串，兩者皆可轉型
+            $r = $_ | ConvertFrom-Json
+            if ($r.pushed_at) {
+                $pushed = [DateTimeOffset]$r.pushed_at
+                if ($pushed -ge $cutoff) {
+                    [pscustomobject]@{
+                        Pushed     = $pushed
+                        Visibility = ($r.private ? 'private' : 'public') + ($r.archived ? '(arch)' : '')
+                        Owner      = $r.owner
+                        Name       = $r.name
+                        Url        = $r.html_url
+                    }
+                }
+            }
+        } | Sort-Object Url -Unique | Sort-Object Pushed -Descending)
+
+    $line = '=' * 112
+    Write-Host ""
+    Write-Host $line
+    Write-Host "                                  最近 $Days 天內更新的儲存庫 (UPDATED REPOS)                                    "
+    Write-Host $line
+
+    if ($repos.Count -eq 0) {
+        Write-Host "最近 $Days 天內沒有任何儲存庫更新。"
+        return 0
+    }
+
+    $fmt = "{0,-16} | {1,-14} | {2,-18} | {3,-28} | {4}"
+    Write-Host ($fmt -f "最後推送 (Pushed)", "可見性", "擁有者 (Owner)", "專案名 (Repository)", "網址 (URL)")
+    Write-Host ('-' * 112)
+    foreach ($r in $repos) {
+        Write-Host ($fmt -f $r.Pushed.LocalDateTime.ToString('yyyy-MM-dd HH:mm'), $r.Visibility, $r.Owner, $r.Name, $r.Url)
+    }
+    Write-Host ('-' * 112)
+    Write-Host "共 $($repos.Count) 個儲存庫"
+    Write-Host $line
+    return 0
+}
+
+# ==============================================================================
+# 參數解析：選項需在路徑參數之前處理
+#   （本腳本未使用 CmdletBinding，-u / --updated 等會原樣落入 $Paths）
+# ==============================================================================
+$firstArg = if ($Paths -and $Paths.Count -gt 0) { $Paths[0] } else { '' }
+
+switch -Regex ($firstArg) {
+    '^(-h|--help)$' {
+        Write-Usage
+        exit 0
+    }
+    '^(-u|--updated)(=.*)?$' {
+        if ($firstArg -like '--updated=*') {
+            $daysArg = $firstArg.Substring('--updated='.Length)
+        } elseif ($Paths.Count -gt 1) {
+            $daysArg = $Paths[1]
+        } else {
+            $daysArg = "$DefaultUpdatedDays"
+        }
+
+        if ($daysArg -notmatch '^\d+$' -or [int]$daysArg -le 0) {
+            Write-Host "❌ [錯誤] 天數必須為正整數: $daysArg"
+            Write-Usage
+            exit 1
+        }
+
+        exit (Show-UpdatedRepos -Days ([int]$daysArg))
+    }
+    '^-' {
+        Write-Host "❌ [錯誤] 未知的選項: $firstArg"
+        Write-Usage
+        exit 1
+    }
+}
+
+# ==============================================================================
 # 模式 A：指定專案同步（檢查 CLI 參數或 REPOS_FILE）
 # ==============================================================================
 $targetRepos = @()
@@ -225,6 +375,8 @@ if ($targetRepos.Count -gt 0) {
 # ==============================================================================
 # 模式 B：組織批量同步
 # ==============================================================================
+Test-GhTokenAccess
+
 $targetDir = Get-FullPath $DefaultRootDir
 New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
 
