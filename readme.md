@@ -7,6 +7,7 @@ This projects contains my daily operation tools.
 | [shell-scripts/synpjs.sh](shell-scripts/synpjs.sh) | Bulk sync tool for GitHub repos (bash / zsh, Bash 3.2+) |
 | [shell-scripts/synpjs.ps1](shell-scripts/synpjs.ps1) | Same as above for PowerShell 7+, with identical features and arguments |
 | [shell-scripts/qk-tunnel.sh](shell-scripts/qk-tunnel.sh) | Temporarily exposes a local HTTP service at an HTTPS URL via Cloudflare Quick Tunnel |
+| [shell-scripts/qk-tunnel.ps1](shell-scripts/qk-tunnel.ps1) | Same as above for PowerShell 7+ (Windows / macOS / Linux), with identical arguments |
 
 ---
 
