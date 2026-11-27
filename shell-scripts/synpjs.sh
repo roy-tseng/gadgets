@@ -120,8 +120,27 @@ sync_single_repo() {
 
     repo_name=$(basename "$target_path")
 
-    if [ ! -d "$target_path" ]; then
-        echo "❌ [錯誤] 目錄不存在: $target_path"
+    # 目錄不存在或為空目錄時，依路徑結構 <組織>/<repo> 以 SSH 自動 clone
+    if [ ! -d "$target_path" ] || [ -z "$(ls -A "$target_path" 2>/dev/null)" ]; then
+        local parent_dir clone_org clone_url clone_err
+        parent_dir=$(dirname "$target_path")
+        clone_org=$(basename "$parent_dir")
+        clone_url="git@github.com:${clone_org}/${repo_name}.git"
+
+        echo "--> [CLONE] 目錄不存在或為空，下載 ${clone_org}/${repo_name} 至 $target_path..."
+        mkdir -p "$parent_dir"
+        if clone_err=$(git clone "$clone_url" "$target_path" 2>&1); then
+            echo "✅ [完成] ${clone_org}/${repo_name} 下載完成。"
+            record_summary "$clone_org" "$repo_name" "$target_path"
+            return 0
+        fi
+
+        echo "❌ [失敗] ${clone_org}/${repo_name} clone 失敗（請確認路徑格式為 <組織>/<repo>，且具備存取權限）"
+        # 優先顯示 ERROR: / fatal: 開頭的訊息，沒有的話顯示最後一行
+        local reason
+        reason=$(echo "$clone_err" | grep -E '^(ERROR|fatal):' | head -n 1)
+        [ -z "$reason" ] && reason=$(echo "$clone_err" | grep -v '^Cloning into' | grep . | tail -n 1)
+        echo "          $reason"
         return 1
     fi
 

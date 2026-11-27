@@ -34,7 +34,7 @@ The PowerShell version takes the same arguments: replace `./synpjs.sh` with `./s
 
 | Mode | Triggered when | What it does | Authentication used |
 |---|---|---|---|
-| A: sync given repos | Paths are passed, or `repos.txt` exists in the current directory | Runs `git pull --ff-only` on each local path in parallel (duplicate paths are pulled once) | SSH key (git) |
+| A: sync given repos | Paths are passed, or `repos.txt` exists in the current directory | Runs `git pull --ff-only` on each local path in parallel (duplicate paths are pulled once). A missing or empty directory is cloned first from `git@github.com:<org>/<repo>.git`, where `<org>` and `<repo>` are the last two parts of the path | SSH key (git) |
 | B: bulk sync organizations | No arguments and no `repos.txt` | Uses `gh` to list every non-archived repo in each organization, then clones missing ones and pulls existing ones | `gh` token to list repos; SSH key to clone / pull |
 | C: list recent updates | `-u` / `--updated` | Lists repos pushed to in the last N days; does not clone or pull anything | `gh` token |
 

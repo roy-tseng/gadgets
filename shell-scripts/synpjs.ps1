@@ -103,8 +103,27 @@ function Sync-SingleRepo {
     $org = '-'
     $repoName = Split-Path -Leaf $TargetPath
 
-    if (-not (Test-Path -LiteralPath $TargetPath -PathType Container)) {
-        Write-Host "❌ [錯誤] 目錄不存在: $TargetPath"
+    # 目錄不存在或為空目錄時，依路徑結構 <組織>/<repo> 以 SSH 自動 clone
+    $isMissing = -not (Test-Path -LiteralPath $TargetPath -PathType Container)
+    $isEmpty = (-not $isMissing) -and -not (Get-ChildItem -LiteralPath $TargetPath -Force | Select-Object -First 1)
+    if ($isMissing -or $isEmpty) {
+        $parentDir = Split-Path -Parent $TargetPath
+        $cloneOrg = Split-Path -Leaf $parentDir
+        $cloneUrl = "git@github.com:$cloneOrg/$repoName.git"
+
+        Write-Host "--> [CLONE] 目錄不存在或為空，下載 $cloneOrg/$repoName 至 $TargetPath..."
+        New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
+        $cloneErr = git clone $cloneUrl $TargetPath 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "✅ [完成] $cloneOrg/$repoName 下載完成。"
+            return (New-SummaryRecord -Org $cloneOrg -Repo $repoName -Path $TargetPath)
+        }
+
+        # 優先顯示 ERROR: / fatal: 開頭的訊息，沒有的話顯示最後一行
+        $errLines = @($cloneErr | ForEach-Object { "$_".Trim() } | Where-Object { $_ -and $_ -notlike 'Cloning into*' })
+        $lastErr = ($errLines | Where-Object { $_ -match '^(ERROR|fatal):' } | Select-Object -First 1) ?? ($errLines | Select-Object -Last 1)
+        Write-Host "❌ [失敗] $cloneOrg/$repoName clone 失敗（請確認路徑格式為 <組織>/<repo>，且具備存取權限）"
+        Write-Host "          $lastErr"
         return
     }
 
