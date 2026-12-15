@@ -31,29 +31,45 @@ This projects contains my daily operation tools.
 
 The PowerShell version takes the same arguments: replace `./synpjs.sh` with `./synpjs.ps1`.
 
+#### Run it from any directory with a symlink
+
+```bash
+mkdir -p ~/.local/bin      # must be in your PATH
+ln -s "$(pwd)/shell-scripts/synpjs.sh" ~/.local/bin/synpjs
+```
+
+Both versions follow symlinks back to the real script, so `repos.txt` and `orgs.txt` are always read from the directory that contains the script, not from the directory you run it in or the one that holds the link.
+
+Git Bash on Windows copies the file instead of linking it by default, so the copy looks for the configuration files next to itself. Use WSL or a PowerShell symlink there:
+
+```powershell
+# Needs an elevated terminal or Developer Mode
+New-Item -ItemType SymbolicLink -Path <directory in PATH>/synpjs.ps1 -Target "$PWD/shell-scripts/synpjs.ps1"
+```
+
 ### Modes
 
 | Mode | Triggered when | What it does | Authentication used |
 |---|---|---|---|
-| A: sync given repos | Paths are passed, or `repos.txt` exists in the current directory | Runs `git pull --ff-only` on each local path in parallel (duplicate paths are pulled once). A missing or empty directory is cloned first from `git@github.com:<org>/<repo>.git`, where `<org>` and `<repo>` are the last two parts of the path | SSH key (git) |
+| A: sync given repos | Paths are passed, or `repos.txt` exists in the script directory | Runs `git pull --ff-only` on each local path in parallel (duplicate paths are pulled once). A missing or empty directory is cloned first from `git@github.com:<org>/<repo>.git`, where `<org>` and `<repo>` are the last two parts of the path | SSH key (git) |
 | B: bulk sync organizations | No arguments and no `repos.txt` | Uses `gh` to list every non-archived repo in each organization, then clones missing ones and pulls existing ones | `gh` token to list repos; SSH key to clone / pull |
 | C: list recent updates | `-u` / `--updated` | Lists repos pushed to in the last N days; does not clone or pull anything | `gh` token |
 
-> ⚠️ **Selection order**: if `repos.txt` exists in the current directory, running without arguments uses Mode A, never Mode B.
-> To run Mode B, run the script from a directory without `repos.txt`, or rename the file first.
+> ⚠️ **Selection order**: if `repos.txt` exists in the script directory, running without arguments uses Mode A, never Mode B.
+> To run Mode B, rename `repos.txt` or comment out every line in it first.
 
 Modes A and B finish with a summary table (organization, repo, current branch, full path).
 
 ### Configuration files (both listed in `.gitignore`)
 
-Both files are read from the current directory. One entry per line; blank lines and lines starting with `#` are ignored.
+Both files are read from the directory that contains the script (symlinks are followed). One entry per line; blank lines and lines starting with `#` are ignored.
 
-- `repos.txt`: local repo paths to sync in Mode A
+- `repos.txt`: local repo paths to sync in Mode A. Relative paths here start from the script directory; relative paths passed as arguments start from the current directory
 - `orgs.txt`: organizations to sync in Mode B; if missing or empty, every organization the account belongs to is fetched automatically
 
 Other settings:
 
-- `DEFAULT_ROOT_DIR` environment variable: clone root for Mode B; repos are placed at `<root>/<org>/<repo>`
+- `DEFAULT_ROOT_DIR` environment variable: clone root for Mode B; repos are placed at `<root>/<org>/<repo>`. Defaults to `org_repos` in the script directory for `synpjs.sh`, and `C:/dev/projects/orgs` for `synpjs.ps1`
 - `MAX_JOBS` in the script: maximum number of parallel jobs (default: 6)
 
 ### Mode C: what counts as "updated"

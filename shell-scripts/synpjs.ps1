@@ -20,7 +20,7 @@
 # 【使用方式】
 #   1. 模式 A：指定專案同步（支援併行，路徑支援萬用字元）
 #      ./synpjs.ps1 ./org_repos/MyOrg/pos ./org_repos/MyOrg/scm-*
-#      或是由 repos.txt 自動載入路徑後併行同步。
+#      或是由腳本目錄的 repos.txt 自動載入路徑後併行同步。
 #
 #   2. 模式 B：組織批量同步（支援併行）
 #      ./synpjs.ps1
@@ -33,6 +33,9 @@
 #
 #   4. 顯示說明：
 #      ./synpjs.ps1 -h
+#
+#   5. 以軟連結在任何目錄執行（設定檔仍讀取腳本真正所在的目錄；Windows 建立軟連結需系統管理員或開發人員模式）：
+#      New-Item -ItemType SymbolicLink -Path <PATH 內的目錄>/synpjs.ps1 -Target "$PWD/synpjs.ps1"
 #
 # ==============================================================================
 
@@ -47,9 +50,18 @@ $ErrorActionPreference = 'Stop'
 # ==============================================================================
 # 設定區
 # ==============================================================================
+# 腳本真正所在的目錄（逐層追完軟連結；ResolveLinkTarget 需 7.2+，所以自行處理）
+$scriptItem = Get-Item -LiteralPath $PSCommandPath -Force
+while ($scriptItem.LinkType -eq 'SymbolicLink') {
+    $linkTarget = @($scriptItem.Target)[0]
+    if (-not [System.IO.Path]::IsPathRooted($linkTarget)) { $linkTarget = Join-Path $scriptItem.DirectoryName $linkTarget }
+    $scriptItem = Get-Item -LiteralPath $linkTarget -Force
+}
+$ScriptDir = $scriptItem.DirectoryName
+
 $MaxJobs = 6
-$ReposFile = "repos.txt"
-$OrgsFile = "orgs.txt"
+$ReposFile = Join-Path $ScriptDir "repos.txt"
+$OrgsFile = Join-Path $ScriptDir "orgs.txt"
 $DefaultRootDir = if ($env:DEFAULT_ROOT_DIR) { $env:DEFAULT_ROOT_DIR } else { "C:/dev/projects/orgs" }
 
 # ==============================================================================
@@ -360,7 +372,10 @@ $targetRepos = @()
 if ($Paths -and $Paths.Count -gt 0) {
     $targetRepos = $Paths
 } elseif (Test-Path -LiteralPath $ReposFile -PathType Leaf) {
-    $targetRepos = @(Read-ValidLines $ReposFile)
+    # 檔案內的相對路徑以腳本目錄為準（命令列給的路徑則以目前目錄為準）
+    $targetRepos = @(Read-ValidLines $ReposFile | ForEach-Object {
+            if ([System.IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path $ScriptDir $_ }
+        })
 }
 
 if ($targetRepos.Count -gt 0) {

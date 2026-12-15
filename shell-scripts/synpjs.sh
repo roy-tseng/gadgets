@@ -22,7 +22,7 @@
 #
 #   2. 模式 A：指定專案同步（支援併行）
 #      ./synpjs.sh ./org_repos/MyOrg/pos ./org_repos/MyOrg/scm-*
-#      或是由 repos.txt 自動載入路徑後併行同步。
+#      或是由腳本目錄的 repos.txt 自動載入路徑後併行同步。
 #
 #   3. 模式 B：組織批量同步（支援併行）
 #      ./synpjs.sh
@@ -36,6 +36,9 @@
 #   5. 顯示說明：
 #      ./synpjs.sh -h
 #
+#   6. 以軟連結在任何目錄執行（設定檔仍讀取腳本真正所在的目錄）：
+#      ln -s "$(pwd)/synpjs.sh" ~/.local/bin/synpjs
+#
 # ==============================================================================
 
 set -eu
@@ -43,10 +46,22 @@ set -eu
 # ==============================================================================
 # 設定區
 # ==============================================================================
+# 腳本真正所在的目錄（逐層追完軟連結；macOS 的 readlink 沒有 -f，所以自行處理）
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SCRIPT_SOURCE" ]; do
+    LINK_DIR=$(cd -P "$(dirname "$SCRIPT_SOURCE")" && pwd)
+    SCRIPT_SOURCE=$(readlink "$SCRIPT_SOURCE")
+    case "$SCRIPT_SOURCE" in
+        /*) ;;
+        *) SCRIPT_SOURCE="$LINK_DIR/$SCRIPT_SOURCE" ;;
+    esac
+done
+SCRIPT_DIR=$(cd -P "$(dirname "$SCRIPT_SOURCE")" && pwd)
+
 MAX_JOBS=6
-REPOS_FILE="repos.txt"
-ORGS_FILE="orgs.txt"
-DEFAULT_ROOT_DIR="${DEFAULT_ROOT_DIR:-./org_repos}"
+REPOS_FILE="$SCRIPT_DIR/repos.txt"
+ORGS_FILE="$SCRIPT_DIR/orgs.txt"
+DEFAULT_ROOT_DIR="${DEFAULT_ROOT_DIR:-$SCRIPT_DIR/org_repos}"
 
 # 用於跨子行程彙整 Summary 的臨時檔
 SUMMARY_LOG=$(mktemp /tmp/synpjs_summary.XXXXXX)
@@ -365,7 +380,12 @@ if [ "$#" -gt 0 ]; then
     TARGET_REPOS=("$@")
 elif [ -f "$REPOS_FILE" ]; then
     while IFS= read -r repo_item; do
-        [ -n "$repo_item" ] && TARGET_REPOS+=("$repo_item")
+        # 檔案內的相對路徑以腳本目錄為準（命令列給的路徑則以目前目錄為準）
+        case "$repo_item" in
+            /*|\\*|[A-Za-z]:*) ;;
+            *) repo_item="$SCRIPT_DIR/$repo_item" ;;
+        esac
+        TARGET_REPOS+=("$repo_item")
     done < <(read_valid_lines "$REPOS_FILE")
 fi
 
