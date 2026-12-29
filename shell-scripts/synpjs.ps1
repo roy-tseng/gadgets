@@ -30,6 +30,9 @@
 #      ./synpjs.ps1 -u            # 最近 3 天
 #      ./synpjs.ps1 -u 7          # 最近 7 天
 #      ./synpjs.ps1 --updated=14  # 最近 14 天
+#      加上 sw 會將對應的本機專案切換至最近推送的分支並更新：
+#      ./synpjs.ps1 -u sw         # 最近 3 天，並切換分支
+#      ./synpjs.ps1 -u 7 sw       # 最近 7 天，並切換分支
 #
 #   4. 顯示說明：
 #      ./synpjs.ps1 -h
@@ -231,10 +234,11 @@ function Write-Usage {
     $name = Split-Path -Leaf $PSCommandPath
     Write-Host @"
 用法:
-  $name [專案路徑 ...]       指定專案同步（未給路徑時讀取 $ReposFile）
-  $name                      組織批量同步（讀取 $OrgsFile 或自動取得所屬組織）
-  $name -u|--updated [天數]  列出最近 N 天內有更新的儲存庫（預設 $DefaultUpdatedDays 天）
-  $name -h|--help            顯示此說明
+  $name [專案路徑 ...]          指定專案同步（未給路徑時讀取 $ReposFile）
+  $name                         組織批量同步（讀取 $OrgsFile 或自動取得所屬組織）
+  $name -u|--updated [天數]     列出最近 N 天內有更新的儲存庫（預設 $DefaultUpdatedDays 天）
+  $name -u|--updated [天數] sw  同上，並將本機專案切換至最近推送的分支
+  $name -h|--help               顯示此說明
 "@
 }
 
@@ -289,6 +293,7 @@ function Get-LastPushedBranch {
 function Show-UpdatedRepos {
     param([int]$Days)
 
+    $script:UpdatedRepos = @()
     Test-GhTokenAccess
     Write-Host "==> 查詢最近 $Days 天內有更新的儲存庫（個人 / 協作 / 組織，public + private）..."
 
@@ -346,6 +351,201 @@ function Show-UpdatedRepos {
     Write-Host ('-' * 112)
     Write-Host "共 $($repos.Count) 個儲存庫"
     Write-Host $line
+    $script:UpdatedRepos = $repos
+    return 0
+}
+
+# ==============================================================================
+# 輔助函式：收集 sw 要比對的本機專案路徑（找不到根目錄時回傳 $null）
+#   依序為 repos.txt > orgs.txt > DEFAULT_ROOT_DIR，只使用第一個有內容的來源
+# ==============================================================================
+function Get-LocalPaths {
+    $items = @(Read-ValidLines $ReposFile)
+    if ($items.Count -gt 0) {
+        Write-Host "==> 專案來源: $ReposFile"
+        $found = foreach ($item in $items) {
+            # 檔案內的相對路徑以腳本目錄為準
+            if (-not [System.IO.Path]::IsPathRooted($item)) { $item = Join-Path $ScriptDir $item }
+            if ([WildcardPattern]::ContainsWildcardCharacters($item)) {
+                (Get-Item -Path $item -ErrorAction SilentlyContinue | Where-Object PSIsContainer).FullName
+            } else {
+                $item
+            }
+        }
+        return , @($found | Where-Object { $_ })
+    }
+
+    $rootDir = Get-FullPath $DefaultRootDir
+    if (-not (Test-Path -LiteralPath $rootDir -PathType Container)) {
+        Write-Host "❌ [錯誤] 找不到專案根目錄: $DefaultRootDir（可用環境變數 DEFAULT_ROOT_DIR 指定）"
+        return $null
+    }
+
+    $orgNames = @(Read-ValidLines $OrgsFile)
+    if ($orgNames.Count -gt 0) {
+        Write-Host "==> 專案來源: $OrgsFile（根目錄 $DefaultRootDir）"
+        $orgDirs = @($orgNames | ForEach-Object { Join-Path $rootDir $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+    } else {
+        Write-Host "==> 專案來源: $DefaultRootDir"
+        $orgDirs = @((Get-ChildItem -LiteralPath $rootDir -Directory).FullName | Where-Object { $_ })
+    }
+    return , @($orgDirs | ForEach-Object { (Get-ChildItem -LiteralPath $_ -Directory).FullName } | Where-Object { $_ })
+}
+
+# ==============================================================================
+# 輔助函式：從本機專案的 origin 網址取得 <owner>/<repo>（轉為小寫，無法解析時不輸出）
+# ==============================================================================
+function Get-OriginSlug {
+    param([string]$Path)
+
+    $url = "$(git -C $Path config --get remote.origin.url 2>$null)" -replace '/$', '' -replace '\.git$', ''
+    if ($url -match '[:/]([^/:]+)/([^/:]+)$') { "$($Matches[1])/$($Matches[2])".ToLowerInvariant() }
+}
+
+# ==============================================================================
+# 輔助函式：將單一本機專案切換至指定分支並快轉更新
+#   只做安全的操作：不 stash、不 reset、不強制切換
+# ==============================================================================
+function Switch-RepoBranch {
+    param([int]$Index, [string]$Label, [string]$Branch, [string]$Path)
+
+    $old = '-'
+    $new = '-'
+    $result = '已跳過'
+    $reason = ''
+
+    $gitDir = Join-Path $Path '.git'
+    $old = "$(git -C $Path symbolic-ref --short -q HEAD 2>$null)"
+    $busy = 'rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG' |
+        Where-Object { Test-Path -LiteralPath (Join-Path $gitDir $_) }
+    if ($busy) {
+        $reason = '有進行中的 rebase / merge 等操作'
+    } elseif (-not $old) {
+        $reason = '目前為 detached HEAD'
+    } elseif ($Branch.StartsWith('-')) {
+        $reason = '查不到最近推送的分支'
+    } else {
+        $changes = git -C $Path status --porcelain 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            $reason = '無法讀取 git 狀態'
+        } elseif ($changes) {
+            $reason = '有未提交的改動'
+        }
+    }
+    if (-not $old) { $old = 'DETACHED' }
+    $new = $old
+
+    if (-not $reason) {
+        Write-Host "--> [SWITCH] ${Label}: $old -> $Branch..."
+        git -C $Path fetch origin "+refs/heads/${Branch}:refs/remotes/origin/$Branch" *> $null
+        if ($LASTEXITCODE -ne 0) {
+            # ls-remote --exit-code 回傳 2 代表連線正常但遠端沒有該分支
+            git -C $Path ls-remote --exit-code origin "refs/heads/$Branch" *> $null
+            if ($LASTEXITCODE -eq 2) {
+                $reason = "遠端已沒有分支 $Branch"
+            } else {
+                $result = '已失敗'
+                $reason = 'fetch 失敗，請確認網路與存取權限'
+            }
+        } elseif ($old -cne $Branch) {
+            git -C $Path show-ref --verify --quiet "refs/heads/$Branch" *> $null
+            if ($LASTEXITCODE -eq 0) {
+                git -C $Path checkout -q $Branch '--' *> $null
+            } else {
+                git -C $Path checkout -q -b $Branch --track "origin/$Branch" *> $null
+            }
+            # 以實際所在分支判斷（post-checkout hook 失敗時分支仍可能已切換）
+            $new = "$(git -C $Path symbolic-ref --short -q HEAD 2>$null)"
+            if (-not $new) { $new = 'DETACHED' }
+            if ($new -cne $Branch) {
+                $result = '已失敗'
+                $reason = "無法切換至分支 $Branch"
+            }
+        }
+    }
+
+    if (-not $reason) {
+        git -C $Path merge --ff-only "refs/remotes/origin/$Branch" *> $null
+        if ($LASTEXITCODE -ne 0) {
+            $result = '未更新'
+            $reason = "已在分支 $Branch，但無法快轉更新（可能存在分支分歧）"
+        } elseif ($old -ceq $Branch) {
+            $result = '已更新'
+        } else {
+            $result = '已切換'
+        }
+    }
+
+    switch ($result) {
+        '已跳過' { Write-Host "⚠️  [跳過] ${Label}: $reason" }
+        '已失敗' { Write-Host "❌ [失敗] ${Label}: $reason" }
+        '未更新' { Write-Host "⚠️  [警告] ${Label}: $reason" }
+        default { Write-Host "✅ [完成] ${Label}: $result ($new)" }
+    }
+
+    [pscustomobject]@{ Index = $Index; Label = $Label; Old = $old; New = $new; Result = $result; Path = $Path }
+}
+
+# ==============================================================================
+# 模式 C 的 sw：將更新清單中的本機專案切換至最近推送的分支
+# ==============================================================================
+function Switch-UpdatedRepos {
+    if (-not $script:UpdatedRepos) { return 0 }
+
+    Write-Host ""
+    $localPaths = Get-LocalPaths
+    if ($null -eq $localPaths) { return 1 }
+
+    # 建立「<owner>/<repo> → 完整路徑」對照表，重複的路徑只處理一次
+    $localMap = @{}
+    $seen = [System.Collections.Generic.HashSet[string]]::new()
+    foreach ($path in $localPaths) {
+        if (-not (Test-Path -LiteralPath (Join-Path $path '.git') -PathType Container)) { continue }
+        $path = (Get-FullPath $path).TrimEnd('/', '\')
+        if (-not $seen.Add($path)) { continue }
+        $slug = Get-OriginSlug $path
+        if ($slug) { $localMap[$slug] = @($localMap[$slug] | Where-Object { $_ }) + $path }
+    }
+
+    # 同一儲存庫有多份本機目錄時逐一處理；
+    # 不在來源範圍內的儲存庫只計數，不逐一顯示
+    $index = 0
+    $unmatched = 0
+    $jobs = @(foreach ($r in $script:UpdatedRepos) {
+        $label = "$($r.Owner)/$($r.Name)"
+        $matchedPaths = $localMap[$label.ToLowerInvariant()]
+        if (-not $matchedPaths) {
+            $unmatched++
+            continue
+        }
+        foreach ($path in $matchedPaths) {
+            $index++
+            [pscustomobject]@{ Index = $index; Label = $label; Branch = $r.Branch; Path = $path }
+        }
+    })
+
+    $switchFunc = ${function:Switch-RepoBranch}.ToString()
+    $results = $jobs | ForEach-Object -ThrottleLimit $MaxJobs -Parallel {
+        ${function:Switch-RepoBranch} = $using:switchFunc
+        Switch-RepoBranch -Index $_.Index -Label $_.Label -Branch $_.Branch -Path $_.Path
+    } | Sort-Object Index
+
+    if ($jobs.Count -gt 0) {
+        $line = '=' * 112
+        Write-Host ""
+        Write-Host $line
+        Write-Host "                                        分支切換結果 (SWITCH RESULT)"
+        Write-Host $line
+        Write-Host "專案 (Repository)                        | 原分支 (From)                | 新分支 (To)                  | 結果   | 完整路徑 (Full Path)"
+        Write-Host ('-' * 112)
+        foreach ($r in $results) {
+            Write-Host ("{0,-40} | {1,-28} | {2,-28} | {3} | {4}" -f $r.Label, $r.Old, $r.New, $r.Result, $r.Path)
+        }
+        Write-Host $line
+    }
+    if ($unmatched -gt 0) {
+        Write-Host "另有 $unmatched 個儲存庫不在來源範圍內，未處理"
+    }
     return 0
 }
 
@@ -361,12 +561,18 @@ switch -Regex ($firstArg) {
         exit 0
     }
     '^(-u|--updated)(=.*)?$' {
+        $daysArg = "$DefaultUpdatedDays"
+        $switchBranch = $false
+        $restArgs = @($Paths | Select-Object -Skip 1)
         if ($firstArg -like '--updated=*') {
             $daysArg = $firstArg.Substring('--updated='.Length)
-        } elseif ($Paths.Count -gt 1) {
-            $daysArg = $Paths[1]
-        } else {
-            $daysArg = "$DefaultUpdatedDays"
+        } elseif ($restArgs.Count -gt 0 -and $restArgs[0] -cne 'sw') {
+            if ($restArgs[0]) { $daysArg = $restArgs[0] }
+            $restArgs = @($restArgs | Select-Object -Skip 1)
+        }
+        if ($restArgs.Count -gt 0 -and $restArgs[0] -ceq 'sw') {
+            $switchBranch = $true
+            $restArgs = @($restArgs | Select-Object -Skip 1)
         }
 
         if ($daysArg -notmatch '^\d+$' -or [int]$daysArg -le 0) {
@@ -375,7 +581,15 @@ switch -Regex ($firstArg) {
             exit 1
         }
 
-        exit (Show-UpdatedRepos -Days ([int]$daysArg))
+        if ($restArgs.Count -gt 0) {
+            Write-Host "❌ [錯誤] 無法識別的參數: $restArgs"
+            Write-Usage
+            exit 1
+        }
+
+        $exitCode = Show-UpdatedRepos -Days ([int]$daysArg)
+        if ($exitCode -eq 0 -and $switchBranch) { $exitCode = Switch-UpdatedRepos }
+        exit $exitCode
     }
     '^-' {
         Write-Host "❌ [錯誤] 未知的選項: $firstArg"

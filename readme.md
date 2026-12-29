@@ -26,6 +26,7 @@ This projects contains my daily operation tools.
 ./synpjs.sh                      # Mode A or B (see the selection order below)
 ./synpjs.sh -u [days]            # Mode C: list repos updated in the last N days (default: 3)
 ./synpjs.sh --updated=14         # Same, for the last 14 days
+./synpjs.sh -u [days] sw         # Mode C, then switch local repos to the most recently pushed branch
 ./synpjs.sh -h                   # Show help
 ```
 
@@ -53,7 +54,7 @@ New-Item -ItemType SymbolicLink -Path <directory in PATH>/synpjs.ps1 -Target "$P
 |---|---|---|---|
 | A: sync given repos | Paths are passed, or `repos.txt` exists in the script directory | Runs `git pull --ff-only` on each local path in parallel (duplicate paths are pulled once). A missing or empty directory is cloned first from `git@github.com:<org>/<repo>.git`, where `<org>` and `<repo>` are the last two parts of the path | SSH key (git) |
 | B: bulk sync organizations | No arguments and no `repos.txt` | Uses `gh` to list every non-archived repo in each organization, then clones missing ones and pulls existing ones | `gh` token to list repos; SSH key to clone / pull |
-| C: list recent updates | `-u` / `--updated` | Lists repos pushed to in the last N days; does not clone or pull anything | `gh` token |
+| C: list recent updates | `-u` / `--updated` | Lists repos pushed to in the last N days; does not clone or pull anything unless `sw` is added (see [Switching branches](#mode-c-switching-local-repos-with-sw)) | `gh` token; SSH key with `sw` |
 
 > ⚠️ **Selection order**: if `repos.txt` exists in the script directory, running without arguments uses Mode A, never Mode B.
 > To run Mode B, rename `repos.txt` or comment out every line in it first.
@@ -64,12 +65,12 @@ Modes A and B finish with a summary table (organization, repo, current branch, f
 
 Both files are read from the directory that contains the script (symlinks are followed). One entry per line; blank lines and lines starting with `#` are ignored.
 
-- `repos.txt`: local repo paths to sync in Mode A. Relative paths here start from the script directory; relative paths passed as arguments start from the current directory
+- `repos.txt`: local repo paths to sync in Mode A, and the repos that `-u sw` may switch. Relative paths here start from the script directory; relative paths passed as arguments start from the current directory
 - `orgs.txt`: organizations to sync in Mode B; if missing or empty, every organization the account belongs to is fetched automatically
 
 Other settings:
 
-- `DEFAULT_ROOT_DIR` environment variable: clone root for Mode B; repos are placed at `<root>/<org>/<repo>`. Defaults to `org_repos` in the script directory for `synpjs.sh`, and `C:/dev/projects/orgs` for `synpjs.ps1`
+- `DEFAULT_ROOT_DIR` environment variable: clone root for Mode B, also searched by `-u sw`; repos are placed at `<root>/<org>/<repo>`. Defaults to `$HOME/projects/orgs` for `synpjs.sh`, and `C:/dev/projects/orgs` for `synpjs.ps1`
 - `MAX_JOBS` in the script: maximum number of parallel jobs (default: 6)
 
 ### Mode C: what counts as "updated"
@@ -92,6 +93,27 @@ Note: repos that a bot pushes to regularly (for example, automated dependency up
 Output columns: last push time (local time), visibility (archived repos are marked `(arch)`), owner, repo name, branch and URL. Rows are sorted alphabetically by owner (case-insensitive), then newest first within each owner.
 
 The branch column shows the **most recently pushed branch**, which is not always the default branch. It takes one extra API call per listed repo (`repos/<owner>/<repo>/activity`, run in parallel). Branch deletions are skipped, and `-` is shown when the branch cannot be determined.
+
+### Mode C: switching local repos with `sw`
+
+`-u [days] sw` prints the list, then switches each matching local repo to the branch shown in the list and fast-forwards it to `origin`. The branch may be one that a teammate or a bot pushed. A branch that does not exist locally is created and tracks `origin/<branch>`.
+
+Local repos are matched by their `origin` URL, not by folder name. They come from the **first source that has entries**; later sources are not searched:
+
+1. `repos.txt`: only the listed paths
+2. `orgs.txt`: `DEFAULT_ROOT_DIR/<org>/*` for the listed organizations
+3. `DEFAULT_ROOT_DIR/*/*`
+
+| Situation | Result |
+|---|---|
+| Uncommitted changes, including untracked files | Skipped |
+| Detached HEAD, or a rebase / merge / cherry-pick / revert / bisect in progress | Skipped |
+| Branch is `-`, or no longer exists on the remote | Skipped |
+| No matching local repo in the source | Not processed and never cloned; only counted in one line at the end |
+| Already on the branch | Fast-forwarded only |
+| Local and remote branches have diverged | Switched, but not updated; a warning is shown |
+
+It never stashes, resets or forces a checkout. The result table shows the previous branch of each repo, so you can go back with `git switch <branch>`.
 
 ---
 
