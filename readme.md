@@ -89,7 +89,9 @@ A repo is listed when its **`pushed_at`** (the time of the most recent push) fal
 `updated_at` is not used because it also changes on settings edits and stars, so many repos with no code changes would be listed.
 Note: repos that a bot pushes to regularly (for example, automated dependency updates) will always appear.
 
-Output columns: last push time (local time), visibility (archived repos are marked `(arch)`), owner, repo name and URL. Rows are sorted alphabetically by owner (case-insensitive), then newest first within each owner.
+Output columns: last push time (local time), visibility (archived repos are marked `(arch)`), owner, repo name, branch and URL. Rows are sorted alphabetically by owner (case-insensitive), then newest first within each owner.
+
+The branch column shows the **most recently pushed branch**, which is not always the default branch. It takes one extra API call per listed repo (`repos/<owner>/<repo>/activity`, run in parallel). Branch deletions are skipped, and `-` is shown when the branch cannot be determined.
 
 ---
 

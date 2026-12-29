@@ -266,9 +266,25 @@ function Test-GhTokenAccess {
 }
 
 # ==============================================================================
+# 輔助函式：取得儲存庫最近一次推送的分支（略過刪除分支的紀錄，查不到時輸出 -）
+# ==============================================================================
+function Get-LastPushedBranch {
+    param([string]$Owner, [string]$Repo)
+
+    # gh api 失敗時仍會把錯誤 JSON 輸出至 stdout，所以必須以結束代碼判斷
+    $json = gh api "repos/$Owner/$Repo/activity?per_page=30" 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $json) { return '-' }
+
+    $last = ($json | Out-String | ConvertFrom-Json) |
+        Where-Object { $_.activity_type -ne 'branch_deletion' } | Select-Object -First 1
+    if ($last.ref) { $last.ref -creplace '^refs/heads/', '' } else { '-' }
+}
+
+# ==============================================================================
 # 模式 C：列出最近 N 天內有更新 (push) 的儲存庫
 #   使用 user/repos API，affiliation 涵蓋 owner / collaborator / organization_member，
 #   visibility=all 同時包含 public 與 private。
+#   分支欄為最近一次推送的分支（不一定是預設分支），逐一併行查詢 activity API。
 # ==============================================================================
 function Show-UpdatedRepos {
     param([int]$Days)
@@ -287,8 +303,9 @@ function Show-UpdatedRepos {
 
     $cutoff = [DateTimeOffset]::UtcNow.AddDays(-$Days)
 
-    # 去除重複（同一 repo 可能因多重 affiliation 出現），
-    # 再依擁有者名稱字母排序（不分大小寫），同一擁有者內依推送時間由新到舊
+    # 先去除重複（同一 repo 可能因多重 affiliation 出現），再併行查詢各儲存庫最近推送的分支，
+    # 最後依擁有者名稱字母排序（不分大小寫），同一擁有者內依推送時間由新到舊
+    $branchFunc = ${function:Get-LastPushedBranch}.ToString()
     $repos = @($lines | Where-Object { $_ } | ForEach-Object {
             # pushed_at 可能被 ConvertFrom-Json 轉成 DateTime(UTC) 或保留字串，兩者皆可轉型
             $r = $_ | ConvertFrom-Json
@@ -304,7 +321,10 @@ function Show-UpdatedRepos {
                     }
                 }
             }
-        } | Sort-Object Url -Unique | Sort-Object Owner, @{ Expression = 'Pushed'; Descending = $true })
+        } | Sort-Object Url -Unique | ForEach-Object -ThrottleLimit $MaxJobs -Parallel {
+            ${function:Get-LastPushedBranch} = $using:branchFunc
+            $_ | Add-Member -NotePropertyName Branch -NotePropertyValue (Get-LastPushedBranch -Owner $_.Owner -Repo $_.Name) -PassThru
+        } | Sort-Object Owner, @{ Expression = 'Pushed'; Descending = $true })
 
     $line = '=' * 112
     Write-Host ""
@@ -317,11 +337,11 @@ function Show-UpdatedRepos {
         return 0
     }
 
-    $fmt = "{0,-16} | {1,-14} | {2,-18} | {3,-28} | {4}"
-    Write-Host ($fmt -f "最後推送 (Pushed)", "可見性", "擁有者 (Owner)", "專案名 (Repository)", "網址 (URL)")
+    $fmt = "{0,-16} | {1,-14} | {2,-18} | {3,-28} | {4,-22} | {5}"
+    Write-Host ($fmt -f "最後推送 (Pushed)", "可見性", "擁有者 (Owner)", "專案名 (Repository)", "分支 (Branch)", "網址 (URL)")
     Write-Host ('-' * 112)
     foreach ($r in $repos) {
-        Write-Host ($fmt -f $r.Pushed.LocalDateTime.ToString('yyyy-MM-dd HH:mm'), $r.Visibility, $r.Owner, $r.Name, $r.Url)
+        Write-Host ($fmt -f $r.Pushed.LocalDateTime.ToString('yyyy-MM-dd HH:mm'), $r.Visibility, $r.Owner, $r.Name, $r.Branch, $r.Url)
     }
     Write-Host ('-' * 112)
     Write-Host "共 $($repos.Count) 個儲存庫"

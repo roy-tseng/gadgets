@@ -281,13 +281,29 @@ check_gh_token_access() {
 }
 
 # ==============================================================================
+# 輔助函式：取得儲存庫最近一次推送的分支（略過刪除分支的紀錄，查不到時輸出 -）
+# ==============================================================================
+get_last_pushed_branch() {
+    local owner="$1"
+    local repo="$2"
+    local branch
+
+    # gh api 失敗時仍會把錯誤 JSON 輸出至 stdout，所以必須以結束代碼判斷
+    branch=$(gh api "repos/$owner/$repo/activity?per_page=30" \
+        --jq '[.[] | select(.activity_type != "branch_deletion")][0].ref // "" | sub("^refs/heads/"; "")' \
+        2>/dev/null </dev/null) || branch=""
+    echo "${branch:--}"
+}
+
+# ==============================================================================
 # 模式 C：列出最近 N 天內有更新 (push) 的儲存庫
 #   使用 user/repos API，affiliation 涵蓋 owner / collaborator / organization_member，
 #   visibility=all 同時包含 public 與 private。
+#   分支欄為最近一次推送的分支（不一定是預設分支），逐一併行查詢 activity API。
 # ==============================================================================
 list_updated_repos() {
     local days="$1"
-    local result
+    local result pushed visibility owner name url
 
     check_gh_token_access
     echo "==> 查詢最近 ${days} 天內有更新的儲存庫（個人 / 協作 / 組織，public + private）..."
@@ -318,15 +334,21 @@ list_updated_repos() {
         return 0
     fi
 
-    # 先去除重複（同一 repo 可能因多重 affiliation 出現），
-    # 再依擁有者名稱字母排序（不分大小寫），同一擁有者內依推送時間由新到舊
-    echo "$result" | sort -u | sort -t'|' -k3,3f -k1,1r | awk -F'|' '
+    # 先去除重複（同一 repo 可能因多重 affiliation 出現），再併行查詢各儲存庫最近推送的分支
+    while IFS='|' read -r pushed visibility owner name url; do
+        wait_for_job_slot
+        ( echo "${pushed}|${visibility}|${owner}|${name}|${url}|$(get_last_pushed_branch "$owner" "$name")" >> "$SUMMARY_LOG" ) &
+    done <<< "$(echo "$result" | sort -u)"
+    wait
+
+    # 依擁有者名稱字母排序（不分大小寫），同一擁有者內依推送時間由新到舊
+    sort -t'|' -k3,3f -k1,1r "$SUMMARY_LOG" | awk -F'|' '
     BEGIN {
-        printf "%-16s | %-14s | %-18s | %-28s | %s\n", "最後推送 (Pushed)", "可見性", "擁有者 (Owner)", "專案名 (Repository)", "網址 (URL)"
+        printf "%-16s | %-14s | %-18s | %-28s | %-22s | %s\n", "最後推送 (Pushed)", "可見性", "擁有者 (Owner)", "專案名 (Repository)", "分支 (Branch)", "網址 (URL)"
         print "----------------------------------------------------------------------------------------------------------------"
     }
     {
-        printf "%-16s | %-14s | %-18s | %-28s | %s\n", $1, $2, $3, $4, $5
+        printf "%-16s | %-14s | %-18s | %-28s | %-22s | %s\n", $1, $2, $3, $4, $6, $5
         count++
     }
     END {
