@@ -2,7 +2,8 @@
 # =============================================================================
 #  wsl2-setup.sh
 #  WSL2 Ubuntu：版本升級（22.04 → 24.04）、GPU 加速（D3D12）、
-#  嘸蝦米輸入法（fcitx5）、升級後修復與檢查
+#  Windows 版 herdr-app + WSL 整合、嘸蝦米輸入法（fcitx5，備案）、
+#  升級後修復與檢查
 #
 #  用法：
 #    ./wsl2-setup.sh <指令> [選項]
@@ -13,15 +14,20 @@
 #    upgrade       執行 do-release-upgrade（互動式，完成後需 wsl --shutdown）
 #    postupgrade   升級後修復：DNS、第三方來源、nginx、PHP 比對
 #    gpu           啟用 OpenGL GPU 加速（GALLIUM_DRIVER=d3d12）
-#    ime           安裝並啟用 fcitx5 + 嘸蝦米、中文字型、herdr-app X11 alias
+#    herdr         改用 Windows 版 herdr-app + WSL 整合（建議做法）：
+#                  檢查 herdr-core / hc、找 herdr-app.exe、關閉 WSL 版、列出設定步驟
+#    ime           （備案）安裝 fcitx5 + 嘸蝦米、中文字型、herdr-app X11 alias
+#                  只有 Linux GUI 程式需要打中文時才需要
 #    cleanup       檢查並清除升級後殘留的舊套件（autoremove）
 #    check         全面檢查，輸出 PASS / WARN / FAIL 報告
-#    all-post      依序執行 postupgrade → gpu → ime → cleanup → check
+#    all-post      依序執行 postupgrade → gpu → herdr → cleanup → check
+#                  （加 --with-ime 會在 herdr 之後多執行 ime）
 #
 #  選項：
 #    -y, --yes     不詢問，直接執行需要確認的動作
 #    --fix         check / postupgrade 時，自動修正可修正的問題
 #                  （例如移除 nginx 壞掉的 symlink）
+#    --with-ime    all-post 時一併執行 ime
 #    -h, --help    顯示說明
 #
 #  紀錄：
@@ -46,6 +52,7 @@ BASHRC="${HOME}/.bashrc"
 
 ASSUME_YES=0
 AUTO_FIX=0
+WITH_IME=0
 STEP_NO=0
 CUR_STEP_LOG="/dev/null"
 
@@ -396,6 +403,67 @@ step_gpu() {
 }
 
 # =============================================================================
+#  步驟：herdr（Windows 版 herdr-app + WSL 整合）
+# =============================================================================
+find_win_herdr_app() {
+  local p
+  p="$(command -v herdr-app.exe 2>/dev/null)" && { echo "$p"; return 0; }
+  for p in /mnt/c/Users/*/AppData/Local/Programs/herdr-app/herdr-app.exe; do
+    [ -e "$p" ] && { echo "$p"; return 0; }
+  done
+  return 1
+}
+
+step_herdr() {
+  local rc=0 core win
+  # 1) WSL 裡的 Linux 版 herdr-core
+  core="$(command -v herdr-core 2>/dev/null || true)"
+  [ -z "$core" ] && [ -x "$HOME/.local/bin/herdr-core" ] && core="$HOME/.local/bin/herdr-core"
+  if [ -n "$core" ] && grep -q ELF <<< "$(file -L "$core" 2>/dev/null)"; then
+    ok "Linux 版 herdr-core：$core（$("$core" --version 2>/dev/null | head -1)）"
+  else
+    warn "WSL 裡找不到 Linux 版 herdr-core。Windows 版 App 的 Setup 會提示在 WSL 裡安裝（Windows 版 herdr-core 不能當 WSL 核心）"
+  fi
+  if command -v hc >/dev/null; then
+    info "hc ls："; hc ls 2>&1 | tee -a "$CUR_STEP_LOG"
+  fi
+
+  # 2) Windows 版 herdr-app
+  if win="$(find_win_herdr_app)"; then
+    ok "找到 Windows 版 herdr-app：$win"
+    info "版本：$("$win" --version 2>/dev/null | tr -d '\r' | head -1)"
+  else
+    warn "找不到 Windows 版 herdr-app.exe。請在 PowerShell 安裝：irm https://releases.herdr.dev/app/install.ps1 | iex"
+    rc=1
+  fi
+
+  # 3) 關閉 WSL 版 herdr-app（終端機留在 herdr-core 裡）
+  if pgrep -x herdr-app >/dev/null; then
+    if confirm "要關閉 WSL 版 herdr-app 嗎？（終端機與 agent 不會中斷）"; then
+      run "關閉 WSL 版 herdr-app" pkill -x herdr-app
+    fi
+  else
+    ok "WSL 版 herdr-app 沒有在執行"
+  fi
+
+  cat <<'MSG' | tee -a "$CUR_STEP_LOG"
+------------------------------------------------------------------
+ 在 Windows 版 herdr-app 設定 WSL 整合：
+   1. 從開始選單開啟 herdr-app
+   2. Settings → Machines → This computer → 選 WSL → Ubuntu
+   3. 按 Restart（或執行 app.restart）才會生效
+ 在 App 裡開終端機確認：
+   uname -r   → 含 microsoft-standard-WSL2
+   pwd        → /home/<使用者>/...
+   hc ls      → 看得到原本的工作階段
+ 然後用 Windows 嘸蝦米直接打中文（不需要 fcitx5）
+ 官方說明：herdr-app --skill | Select-String -Pattern "wsl" -Context 2,5
+------------------------------------------------------------------
+MSG
+  return $rc
+}
+
+# =============================================================================
 #  步驟：ime（fcitx5 + 嘸蝦米）
 # =============================================================================
 install_boshiamy_manual() {
@@ -583,7 +651,7 @@ step_check() {
     esac
   fi
 
-  log "--- 輸入法 ---"
+  log "--- 輸入法（fcitx5，備案；只用 Windows 版 herdr-app 可忽略）---"
   pgrep -x fcitx5 >/dev/null && c_pass "fcitx5 執行中：$(pgrep -a fcitx5 | head -1)" || c_fail "fcitx5 沒有執行"
   grep -q "disable=wayland" <<< "$(pgrep -a fcitx5 2>/dev/null)" && c_pass "fcitx5 已停用 Wayland 模組" \
     || c_warn "fcitx5 不是用 --disable=wayland,waylandim 啟動（WSLg 上可能自行結束）"
@@ -598,6 +666,16 @@ step_check() {
   [ -S "/run/user/$(id -u)/bus" ] && c_pass "DBus session bus 存在" || c_warn "DBus session bus 不存在"
   bash -ic 'alias herdr-app' >/dev/null 2>&1 && c_pass "herdr-app alias（X11 模式）已設定" || c_warn "沒有 herdr-app alias"
 
+  log "--- herdr-app（Windows 版 + WSL 整合）---"
+  if [ -x "$HOME/.local/bin/herdr-core" ] || command -v herdr-core >/dev/null; then
+    c_pass "WSL 裡有 Linux 版 herdr-core"
+  else
+    c_warn "WSL 裡沒有 herdr-core（Windows 版 App 的 Setup 可安裝）"
+  fi
+  local w; if w="$(find_win_herdr_app)"; then c_pass "Windows 版 herdr-app：$w"
+  else c_warn "找不到 Windows 版 herdr-app.exe"; fi
+  if pgrep -x herdr-app >/dev/null; then c_warn "WSL 版 herdr-app 仍在執行（建議只用 Windows 版）"; fi
+
   log ""
   log "結果：${C_GRN}PASS ${N_PASS}${C_RST} / ${C_YLW}WARN ${N_WARN}${C_RST} / ${C_RED}FAIL ${N_FAIL}${C_RST}"
   [ "$N_FAIL" -eq 0 ]
@@ -606,7 +684,7 @@ step_check() {
 # =============================================================================
 #  主程式
 # =============================================================================
-usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; }
 
 main() {
   local cmd="${1:-}"; shift || true
@@ -614,6 +692,7 @@ main() {
     case "$1" in
       -y|--yes) ASSUME_YES=1 ;;
       --fix)    AUTO_FIX=1 ;;
+      --with-ime) WITH_IME=1 ;;
       -h|--help) usage; exit 0 ;;
       *) echo "未知選項：$1"; usage; exit 2 ;;
     esac
@@ -632,13 +711,15 @@ main() {
     upgrade)     run_step upgrade     step_upgrade     || rc=1 ;;
     postupgrade) run_step postupgrade step_postupgrade || rc=1 ;;
     gpu)         run_step gpu         step_gpu         || rc=1 ;;
+    herdr)       run_step herdr       step_herdr       || rc=1 ;;
     ime)         run_step ime         step_ime         || rc=1 ;;
     cleanup)     run_step cleanup     step_cleanup     || rc=1 ;;
     check)       run_step check       step_check       || rc=1 ;;
     all-post)
       run_step postupgrade step_postupgrade || rc=1
       run_step gpu         step_gpu         || rc=1
-      run_step ime         step_ime         || rc=1
+      run_step herdr       step_herdr       || rc=1
+      if [ "$WITH_IME" -eq 1 ]; then run_step ime step_ime || rc=1; fi
       run_step cleanup     step_cleanup     || rc=1
       run_step check       step_check       || rc=1 ;;
     *) echo "未知指令：$cmd"; usage; exit 2 ;;
